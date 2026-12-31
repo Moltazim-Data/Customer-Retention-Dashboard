@@ -1,0 +1,122 @@
+// =====================================================================
+// NordNet Retention Dashboard – DAX (copy one block at a time)
+// Table names: Customers (from Customers.csv), 'Date', 'Cohort Months'
+// =====================================================================
+
+// ---------- 1. CALCULATED TABLES (Modeling > New table) ----------
+
+Date =
+ADDCOLUMNS (
+    CALENDAR ( DATE ( 2020, 1, 1 ), DATE ( 2026, 12, 31 ) ),
+    "Year", YEAR ( [Date] ),
+    "Month", FORMAT ( [Date], "MMM yy" ),
+    "MonthSort", YEAR ( [Date] ) * 100 + MONTH ( [Date] ),
+    "Quarter", "Q" & QUARTER ( [Date] )
+)
+// After creating: Table tools > Mark as date table > column [Date]
+// Sort column Month by MonthSort.
+
+Cohort Months =
+DATATABLE ( "Month", INTEGER, "Label", STRING,
+    { { 0, "M0" }, { 3, "M3" }, { 6, "M6" }, { 9, "M9" }, { 12, "M12" }, { 18, "M18" }, { 24, "M24" } } )
+// Sort Label by Month.
+
+// ---------- 2. RELATIONSHIPS (Model view) ----------
+// 'Date'[Date] 1 --> * Customers[JoinDate]   (ACTIVE)
+// 'Date'[Date] 1 --> * Customers[ChurnDate]  (INACTIVE, dotted line)
+// 'Cohort Months' has NO relationship.
+
+// ---------- 3. CALCULATED COLUMNS on Customers ----------
+
+Ticket Bucket =
+IF ( Customers[SupportTickets] >= 4, "4+", FORMAT ( Customers[SupportTickets], "0" ) )
+
+Cohort Quarter =
+YEAR ( Customers[JoinDate] ) & " Q" & QUARTER ( Customers[JoinDate] )
+
+Cohort Quarter Start =
+DATE ( YEAR ( Customers[JoinDate] ), ( QUARTER ( Customers[JoinDate] ) - 1 ) * 3 + 1, 1 )
+// Sort Cohort Quarter by Cohort Quarter Start.
+
+// ---------- 4. MEASURES (create a table "_Measures" to hold them) ----------
+
+New Customers =
+COUNTROWS ( Customers )                       // counts by JoinDate (active relationship)
+
+Churned Customers =
+CALCULATE ( COUNTROWS ( Customers ), USERELATIONSHIP ( 'Date'[Date], Customers[ChurnDate] ) )
+
+Active Customers =                            // active at the END of the selected period
+VAR d = MAX ( 'Date'[Date] )
+RETURN
+    CALCULATE (
+        COUNTROWS ( Customers ),
+        REMOVEFILTERS ( 'Date' ),
+        Customers[JoinDate] <= d,
+        ISBLANK ( Customers[ChurnDate] ) || Customers[ChurnDate] > d
+    )
+
+Active at Start =                             // active the day BEFORE the period starts
+VAR s = MIN ( 'Date'[Date] ) - 1
+RETURN
+    CALCULATE (
+        COUNTROWS ( Customers ),
+        REMOVEFILTERS ( 'Date' ),
+        Customers[JoinDate] <= s,
+        ISBLANK ( Customers[ChurnDate] ) || Customers[ChurnDate] > s
+    )
+
+Churn Rate =                                  // churned / customers served in the period
+DIVIDE ( [Churned Customers], [Active at Start] + [New Customers] )
+
+Monthly Churn Rate =                          // use on the monthly trend line
+DIVIDE ( [Churned Customers], [Active at Start] )
+
+Retention Rate =
+1 - [Churn Rate]
+
+Revenue Lost (annual) =
+CALCULATE ( SUM ( Customers[MonthlyCharge] ), USERELATIONSHIP ( 'Date'[Date], Customers[ChurnDate] ) ) * 12
+
+// ---------- 5. PREVIOUS YEAR + KPI LABELS ----------
+
+Active Customers PY =   CALCULATE ( [Active Customers], SAMEPERIODLASTYEAR ( 'Date'[Date] ) )
+New Customers PY =      CALCULATE ( [New Customers], SAMEPERIODLASTYEAR ( 'Date'[Date] ) )
+Churned Customers PY =  CALCULATE ( [Churned Customers], SAMEPERIODLASTYEAR ( 'Date'[Date] ) )
+Churn Rate PY =         CALCULATE ( [Churn Rate], SAMEPERIODLASTYEAR ( 'Date'[Date] ) )
+Revenue Lost PY =       CALCULATE ( [Revenue Lost (annual)], SAMEPERIODLASTYEAR ( 'Date'[Date] ) )
+
+Active Δ % =   DIVIDE ( [Active Customers] - [Active Customers PY], [Active Customers PY] )
+New Δ % =      DIVIDE ( [New Customers] - [New Customers PY], [New Customers PY] )
+Churned Δ % =  DIVIDE ( [Churned Customers] - [Churned Customers PY], [Churned Customers PY] )
+Revenue Lost Δ % = DIVIDE ( [Revenue Lost (annual)] - [Revenue Lost PY], [Revenue Lost PY] )
+Churn Rate Δ pp = ( [Churn Rate] - [Churn Rate PY] ) * 100
+
+// Label for the KPI card subtitle (repeat pattern for each KPI)
+Active Δ Label =
+VAR v = [Active Δ %]
+RETURN IF ( v >= 0, "▲ ", "▼ " ) & FORMAT ( ABS ( v ), "0.0%" ) & "  vs PY"
+
+Churn Rate Δ Label =
+VAR v = [Churn Rate Δ pp]
+RETURN IF ( v >= 0, "▲ ", "▼ " ) & FORMAT ( ABS ( v ), "0.0" ) & " pp  vs PY"
+
+// Colour for conditional formatting (Format > Callout/Subtitle > fx > Field value)
+Color Good When Up =   IF ( [Active Δ %] >= 0, "#14B8A6", "#F25F5C" )
+Color Good When Down = IF ( [Churned Δ %] <= 0, "#14B8A6", "#F25F5C" )
+
+// ---------- 6. COHORT RETENTION (matrix: rows Cohort Quarter, columns Cohort Months[Label]) ----------
+
+Cohort Retention % =
+VAR m = SELECTEDVALUE ( 'Cohort Months'[Month] )
+VAR qEnd = EOMONTH ( MAX ( Customers[Cohort Quarter Start] ), 2 )
+VAR t = EOMONTH ( qEnd, m )
+VAR cohort = CALCULATE ( COUNTROWS ( Customers ), REMOVEFILTERS ( 'Date' ) )
+VAR stillActive =
+    CALCULATE (
+        COUNTROWS ( Customers ),
+        REMOVEFILTERS ( 'Date' ),
+        ISBLANK ( Customers[ChurnDate] ) || Customers[ChurnDate] > t
+    )
+RETURN IF ( t > DATE ( 2026, 12, 31 ), BLANK (), DIVIDE ( stillActive, cohort ) )
+// Visual-level filter on the matrix: Customers[JoinDate] >= 01.01.2024
